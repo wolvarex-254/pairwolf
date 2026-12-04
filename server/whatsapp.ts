@@ -22,6 +22,7 @@ function loadBaileys() {
     DisconnectReason: mod.DisconnectReason,
     useMultiFileAuthState: mod.useMultiFileAuthState,
     fetchLatestBaileysVersion: mod.fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion: mod.fetchLatestWaWebVersion,
     makeCacheableSignalKeyStore: mod.makeCacheableSignalKeyStore,
     Browsers: mod.Browsers,
   };
@@ -31,6 +32,7 @@ const {
   DisconnectReason,
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   makeCacheableSignalKeyStore,
   Browsers,
 } = loadBaileys();
@@ -151,14 +153,53 @@ function cleanupAuthDir(sessionId: string): void {
   }
 }
 
+// The app-state sync key lives in its own file (app-state-sync-key-<id>.json),
+// not in creds.json. The bot needs it for mute/archive, so we bundle it into
+// the SESSION_ID instead of sending creds alone.
+function readAppStateKey(authDir: string): { keyId: string; keyData: any } | null {
+  try {
+    const credsPath = path.join(authDir, "creds.json");
+    if (!fs.existsSync(credsPath)) return null;
+    const creds = JSON.parse(fs.readFileSync(credsPath, "utf-8"));
+    const keyId = creds?.myAppStateKeyId;
+    if (!keyId) return null;
+    const keyPath = path.join(authDir, "app-state-sync-key-" + keyId + ".json");
+    if (!fs.existsSync(keyPath)) return null;
+    const keyData = JSON.parse(fs.readFileSync(keyPath, "utf-8"));
+    return { keyId, keyData };
+  } catch (e) {
+    return null;
+  }
+}
+
+// Wait for the phone to share the app-state sync key. It arrives during the
+// initial sync, shortly after connect. Returns null on timeout - the caller
+// then falls back to a creds-only SESSION_ID.
+async function waitForAppStateKey(authDir: string, timeoutMs = 60000): Promise<{ keyId: string; keyData: any } | null> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const found = readAppStateKey(authDir);
+    if (found) return found;
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  return readAppStateKey(authDir);
+}
+
 function readRealCredentials(authDir: string): string | null {
   try {
     const credsPath = path.join(authDir, "creds.json");
-    if (fs.existsSync(credsPath)) {
-      const credsData = fs.readFileSync(credsPath, "utf-8");
-      return Buffer.from(credsData).toString("base64");
+    if (!fs.existsSync(credsPath)) return null;
+    const key = readAppStateKey(authDir);
+    if (key) {
+      const creds = JSON.parse(fs.readFileSync(credsPath, "utf-8"));
+      const bundle = {
+        creds,
+        keys: { "app-state-sync-key": { [key.keyId]: key.keyData } },
+      };
+      return Buffer.from(JSON.stringify(bundle)).toString("base64");
     }
-    return null;
+    const credsData = fs.readFileSync(credsPath, "utf-8");
+    return Buffer.from(credsData).toString("base64");
   } catch (e) {
     return null;
   }
@@ -229,13 +270,23 @@ async function connectSession(session: WASession, pairServer: number = 1): Promi
 
   const { state, saveCreds } = await useMultiFileAuthState(session.authDir);
   let version: [number, number, number];
-  try {
-    const fetched = await fetchLatestBaileysVersion();
-    version = fetched.version;
-    log(`Using WhatsApp version: ${version.join(".")} on Server ${pairServer}`, "whatsapp");
-  } catch (e) {
-    version = [2, 3000, 1015901307];
-    log(`Failed to fetch version, using fallback: ${version.join(".")} on Server ${pairServer}`, "whatsapp");
+  // Prefer the live WhatsApp Web version (web.whatsapp.com/sw.js). WhatsApp
+  // rejects the handshake with 405 when the client version is stale, and
+  // the Baileys repo manifest lags behind the live version. Fall back to
+  // the Baileys manifest, then to a hardcoded version.
+  const waWeb = await fetchLatestWaWebVersion().catch(() => null);
+  if (waWeb && waWeb.isLatest && !waWeb.error && waWeb.version) {
+    version = waWeb.version;
+    log(`Using WhatsApp version (live WaWeb): ${version.join(".")} on Server ${pairServer}`, "whatsapp");
+  } else {
+    try {
+      const fetched = await fetchLatestBaileysVersion();
+      version = fetched.version;
+      log(`Using WhatsApp version (Baileys manifest): ${version.join(".")} on Server ${pairServer}`, "whatsapp");
+    } catch (e) {
+      version = [2, 3000, 1015901307];
+      log(`Failed to fetch version, using fallback: ${version.join(".")} on Server ${pairServer}`, "whatsapp");
+    }
   }
 
   const browsers = [
@@ -378,7 +429,14 @@ async function connectSession(session: WASession, pairServer: number = 1): Promi
       recordSession(session);
 
       await saveCreds();
-      await new Promise((r) => setTimeout(r, 1000));
+      // Wait for the phone to share the app-state sync key (mute/archive
+      // need it). Falls back to creds-only if it never arrives.
+      const appKey = await waitForAppStateKey(session.authDir);
+      if (appKey) {
+        log("App-state sync key " + appKey.keyId + " received for session " + session.sessionId, "whatsapp");
+      } else {
+        log("App-state sync key not received for session " + session.sessionId + " - SESSION_ID will be creds-only", "whatsapp");
+      }
 
       const realCreds = readRealCredentials(session.authDir);
       if (realCreds) {
@@ -461,7 +519,7 @@ async function performPostConnectionActions(session: WASession): Promise<void> {
 
         await new Promise((r) => setTimeout(r, 2000));
 
-        const replyText = `╭⊷『 🐺 SESSION CREATED 』\n│\n├⊷ *Name:* WOLFBOT\n├⊷ *By:* Silent Wolf\n├⊷ *Status:* ⏳ Waiting Deployment\n├⊷ *Deploy On:* host.xwolf.space\n└⊷ *YouTube:* www.youtube.com/@Silentwolf906\n\n╰⊷ *Silent Wolf Online* 🐾\n\n─────────────────────\n⭐ Follow me on GitHub: https://github.com/WOLFTECH-254`;
+        const replyText = `╭⊷『 🐺 SESSION CREATED 』\n│\n├⊷ *Name:* WOLFBOT\n├⊷ *By:* Silent Wolf\n├⊷ *Status:* ⏳ Waiting Deployment\n├⊷ *Deploy On:* https://nodex.wolvarex.com\n└⊷ *YouTube:* www.youtube.com/@wolvarex\n\n╰⊷ *Silent Wolf Online* 🐾\n\n─────────────────────\n⭐ Follow me on GitHub: https://github.com/wolvarex-254`;
 
         await sendWithRetry(sock, userJid, { text: replyText, quoted: sessionMsg }, 3, 2000);
         log(`Sent reply confirmation for session ${session.sessionId}`, "whatsapp");
